@@ -15,17 +15,32 @@
 #include <cuda_runtime.h>
 
 // =============================================================================
-// Model constants (Qwen3-0.6B)
+// Model constants (defaults: Qwen3-0.6B)
+// Override at compile time via -D flags:
+//   -DLDG_HIDDEN_SIZE=2048 -DLDG_INTERMEDIATE_SIZE=2048 -DLDG_NUM_KV_HEADS=2
 // =============================================================================
 
+#ifndef LDG_HIDDEN_SIZE
+#define LDG_HIDDEN_SIZE 1024
+#endif
+#ifndef LDG_INTERMEDIATE_SIZE
+#define LDG_INTERMEDIATE_SIZE 3072
+#endif
+#ifndef LDG_NUM_KV_HEADS
+#define LDG_NUM_KV_HEADS 8
+#endif
+#ifndef LDG_VOCAB_SIZE_OVERRIDE
+#define LDG_VOCAB_SIZE_OVERRIDE 151936
+#endif
+
 constexpr int WARP_SIZE = 32;
-constexpr int HIDDEN_SIZE = 1024;
-constexpr int INTERMEDIATE_SIZE = 3072;
+constexpr int HIDDEN_SIZE = LDG_HIDDEN_SIZE;
+constexpr int INTERMEDIATE_SIZE = LDG_INTERMEDIATE_SIZE;
 constexpr int NUM_Q_HEADS = 16;
-constexpr int NUM_KV_HEADS = 8;
+constexpr int NUM_KV_HEADS = LDG_NUM_KV_HEADS;
 constexpr int HEAD_DIM = 128;
 constexpr int Q_SIZE = NUM_Q_HEADS * HEAD_DIM;   // 2048
-constexpr int KV_SIZE = NUM_KV_HEADS * HEAD_DIM; // 1024
+constexpr int KV_SIZE = NUM_KV_HEADS * HEAD_DIM; // 256 for talker, 1024 for 0.6B
 
 #ifndef LDG_NUM_BLOCKS
 #define LDG_NUM_BLOCKS 128
@@ -70,8 +85,8 @@ constexpr int KV_SIZE = NUM_KV_HEADS * HEAD_DIM; // 1024
 constexpr int LDG_NUM_WARPS = LDG_BLOCK_SIZE / WARP_SIZE;
 constexpr float LDG_RMS_EPS = 1e-6f;
 
-// LM head
-constexpr int LDG_VOCAB_SIZE = 151936;
+// LM head — overridden via -DLDG_VOCAB_SIZE_OVERRIDE for TTS (smaller audio vocab)
+constexpr int LDG_VOCAB_SIZE = LDG_VOCAB_SIZE_OVERRIDE;
 
 struct LDGLayerWeights {
   const __nv_bfloat16 *input_layernorm_weight;
@@ -1215,8 +1230,8 @@ __launch_bounds__(LDG_BLOCK_SIZE, 1) ldg_decode_kernel_persistent(
   if (block_id == 0 && threadIdx.x == 0) {
     *barrier_counter = 0;
     *barrier_sense = 0;
-    atomicExch(kv_flag, 0u);
-    atomicExch(attn_flag, 0u);
+    if (kv_flag)   atomicExch(kv_flag, 0u);
+    if (attn_flag) atomicExch(attn_flag, 0u);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -1333,8 +1348,8 @@ __global__ void __launch_bounds__(LDG_BLOCK_SIZE, 1) ldg_decode_kernel_direct(
   if (block_id == 0 && threadIdx.x == 0) {
     *barrier_counter = 0;
     *barrier_sense = 0;
-    atomicExch(kv_flag, 0u);
-    atomicExch(attn_flag, 0u);
+    if (kv_flag)   atomicExch(kv_flag, 0u);
+    if (attn_flag) atomicExch(attn_flag, 0u);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -1611,6 +1626,12 @@ static inline void ldg_configure_kernel_attributes() {
   }
   configured = true;
   cudaFuncSetAttribute(ldg_decode_kernel_persistent,
+                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                       cudaSharedmemCarveoutMaxShared);
+  cudaFuncSetAttribute(ldg_decode_kernel_direct,
+                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                       cudaSharedmemCarveoutMaxShared);
+  cudaFuncSetAttribute(ldg_lm_head_fused,
                        cudaFuncAttributePreferredSharedMemoryCarveout,
                        cudaSharedmemCarveoutMaxShared);
   cudaFuncSetAttribute(ldg_lm_head_phase1,
